@@ -1,111 +1,202 @@
 // ==WindhawkMod==
 // @id              middle-click-minimize
 // @name            Middle Click Minimize
-// @description     Minimiza a janela ao clicar com o botão do meio (scroll) na barra de título.
-// @version         1.1.1
+// @description     Minimizes (or closes, maximizes, pins on top) the window when middle-clicking on the title bar.
+// @version         1.1.4
 // @author          Ar4ujo_009
+// @github          https://github.com/Ar4ujo009
 // @include         *
 // ==/WindhawkMod==
 
+// ==WindhawkModReadme==
+/*
+# Middle Click Minimize
+
+Middle-click (mouse wheel button) on a window's title bar to minimize it,
+inspired by the GNOME desktop.
+
+## Actions
+
+Each combination can be configured in the mod settings:
+
+- Middle click (default: minimize)
+- Ctrl + middle click (default: close)
+- Shift + middle click (default: maximize / restore)
+
+Available actions: minimize, maximize / restore, close, toggle "always on top",
+or nothing (the app handles the click normally).
+
+## Notes
+
+- Ctrl takes priority over Shift when both are held.
+- Windows that cannot perform the action (no minimize box, disabled by a modal
+  dialog, close button disabled...) are left alone.
+- Elevated (admin) apps only work if Windhawk has the required privileges.
+- Games with anti-cheat: exclude them in the mod's Advanced tab.
+*/
+// ==/WindhawkModReadme==
+
 // ==WindhawkModSettings==
 /*
-- blacklist: "windhawk.exe"
-  $name: "Aplicativos Ignorados (Lista Negra)"
-  $description: "Nomes dos executáveis separados por vírgula. O mod NÃO funcionará nestes programas. (Exemplo: steam.exe, vivaldi.exe)"
+- middleAction: minimize
+  $name: Middle click
+  $options:
+  - minimize: Minimize
+  - maximize: Maximize / restore
+  - close: Close
+  - topmost: Toggle always on top
+  - none: Do nothing
+- ctrlAction: close
+  $name: Ctrl + middle click
+  $options:
+  - minimize: Minimize
+  - maximize: Maximize / restore
+  - close: Close
+  - topmost: Toggle always on top
+  - none: Do nothing
+- shiftAction: maximize
+  $name: Shift + middle click
+  $options:
+  - minimize: Minimize
+  - maximize: Maximize / restore
+  - close: Close
+  - topmost: Toggle always on top
+  - none: Do nothing
 */
 // ==/WindhawkModSettings==
 
-#include <windows.h>
-#include <windhawk_api.h>
-#include <string>
+#include <windhawk_utils.h>
+#include <wchar.h>
 
-// --- Função para ler as configurações da UI e checar a Lista Negra ---
-bool IsProcessBlacklisted() {
-    // Puxa a string digitada pelo usuário nas configurações do Windhawk
-    PCWSTR blacklistStr = Wh_GetStringSetting(L"blacklist");
-    if (!blacklistStr) return false;
+//? ======================= Settings =======================
+enum Action {
+    ACT_NONE,
+    ACT_MINIMIZE,
+    ACT_MAXIMIZE,
+    ACT_CLOSE,
+    ACT_TOPMOST
+};
 
-    std::wstring list = blacklistStr;
-    Wh_FreeStringSetting(blacklistStr); // Libera a memória alocada pela API
+Action g_middleAction = ACT_MINIMIZE;
+Action g_ctrlAction = ACT_CLOSE;
+Action g_shiftAction = ACT_MAXIMIZE;
 
-    // Descobre o nome do executável atual
-    WCHAR exePath[MAX_PATH];
-    GetModuleFileNameW(NULL, exePath, MAX_PATH);
-    WCHAR* exeName = wcsrchr(exePath, L'\\');
-    exeName = exeName ? (exeName + 1) : exePath;
+Action LoadAction(PCWSTR key, Action fallback) {
+    PCWSTR value = Wh_GetStringSetting(key);
+    Action result = fallback;
 
-    // Processa a string separada por vírgulas
-    size_t pos = 0;
-    std::wstring token;
-    std::wstring delimiter = L",";
-    std::wstring s = list + L","; // Adiciona vírgula no final para garantir leitura do último item
+    if (wcscmp(value, L"minimize") == 0) result = ACT_MINIMIZE;
+    else if (wcscmp(value, L"maximize") == 0) result = ACT_MAXIMIZE;
+    else if (wcscmp(value, L"close") == 0) result = ACT_CLOSE;
+    else if (wcscmp(value, L"topmost") == 0) result = ACT_TOPMOST;
+    else if (wcscmp(value, L"none") == 0) result = ACT_NONE;
 
-    while ((pos = s.find(delimiter)) != std::wstring::npos) {
-        token = s.substr(0, pos);
-        
-        // Remove espaços em branco do início e do fim do nome
-        token.erase(0, token.find_first_not_of(L" \t\r\n"));
-        token.erase(token.find_last_not_of(L" \t\r\n") + 1);
-        
-        // Compara com o executável atual (ignorando maiúsculas/minúsculas)
-        if (!token.empty() && _wcsicmp(exeName, token.c_str()) == 0) {
-            return true; // Está na lista negra!
+    //! Always free the string, otherwise it leaks on every settings change
+    Wh_FreeStringSetting(value);
+    return result;
+}
+
+void LoadSettings() {
+    g_middleAction = LoadAction(L"middleAction", ACT_MINIMIZE);
+    g_ctrlAction = LoadAction(L"ctrlAction", ACT_CLOSE);
+    g_shiftAction = LoadAction(L"shiftAction", ACT_MAXIMIZE);
+}
+
+void Wh_ModSettingsChanged() {
+    LoadSettings();
+}
+
+//? ======================= Core logic =======================
+Action PickAction() {
+    //* GetKeyState reflects the keyboard state at the time of the click message
+    if (GetKeyState(VK_CONTROL) & 0x8000) return g_ctrlAction;
+    if (GetKeyState(VK_SHIFT) & 0x8000) return g_shiftAction;
+    return g_middleAction;
+}
+
+// Returns true if the click was consumed, false to let the app handle it
+bool RunAction(HWND target, Action action) {
+    LONG_PTR style = GetWindowLongPtr(target, GWL_STYLE);
+    LONG_PTR exStyle = GetWindowLongPtr(target, GWL_EXSTYLE);
+
+    switch (action) {
+        case ACT_MINIMIZE:
+            //! Only minimize windows that natively have a minimize box
+            if (!(style & WS_MINIMIZEBOX)) return false;
+            PostMessage(target, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+            return true;
+
+        case ACT_MAXIMIZE:
+            if (!(style & WS_MAXIMIZEBOX)) return false;
+            PostMessage(target, WM_SYSCOMMAND, IsZoomed(target) ? SC_RESTORE : SC_MAXIMIZE, 0);
+            return true;
+
+        case ACT_CLOSE:
+            //! Respect windows whose close button is disabled
+            if (GetClassLongPtr(target, GCL_STYLE) & CS_NOCLOSE) return false;
+            PostMessage(target, WM_SYSCOMMAND, SC_CLOSE, 0);
+            return true;
+
+        case ACT_TOPMOST: {
+            //* "Always on top" makes no sense for MDI child windows
+            if (exStyle & WS_EX_MDICHILD) return false;
+            bool isTopmost = (exStyle & WS_EX_TOPMOST) != 0;
+            SetWindowPos(target, isTopmost ? HWND_NOTOPMOST : HWND_TOPMOST,
+                         0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            return true;
         }
-        s.erase(0, pos + delimiter.length());
+
+        default:
+            return false;
     }
-    return false;
 }
 
-// --- Hook para DispatchMessageW (Apps modernos) ---
-typedef LRESULT(WINAPI *DispatchMessageW_t)(const MSG *lpMsg);
-DispatchMessageW_t DispatchMessageW_Original;
-
-LRESULT WINAPI DispatchMessageW_Hook(const MSG *lpMsg) {
-    if (lpMsg && lpMsg->message == WM_NCMBUTTONDOWN && lpMsg->wParam == HTCAPTION) {
-        HWND hRoot = GetAncestor(lpMsg->hwnd, GA_ROOT);
-        PostMessage(hRoot, WM_SYSCOMMAND, SC_MINIMIZE, 0);
-        return 0; 
+bool HandleMiddleClickOnCaption(const MSG* msg) {
+    if (msg->message != WM_NCMBUTTONDOWN || msg->wParam != HTCAPTION) {
+        return false;
     }
-    return DispatchMessageW_Original(lpMsg);
+
+    //* MDI children are handled on their own, everything else uses the root window
+    HWND target = (GetWindowLongPtr(msg->hwnd, GWL_EXSTYLE) & WS_EX_MDICHILD)
+                      ? msg->hwnd
+                      : GetAncestor(msg->hwnd, GA_ROOT);
+
+    //! A window blocked by a modal dialog must not be touched
+    if (!target || !IsWindowEnabled(target)) {
+        return false;
+    }
+
+    Action action = PickAction();
+    bool handled = RunAction(target, action);
+
+    if (handled) {
+        Wh_Log(L"Action %d on window %p", (int)action, target);
+    }
+    return handled;
 }
 
-// --- Hook para DispatchMessageA (Apps ANSI legados) ---
-typedef LRESULT(WINAPI *DispatchMessageA_t)(const MSG *lpMsg);
-DispatchMessageA_t DispatchMessageA_Original;
+//? ======================= Hooks =======================
+using DispatchMessage_t = decltype(&DispatchMessageW);
+DispatchMessage_t DispatchMessageW_Original;
+DispatchMessage_t DispatchMessageA_Original;
 
-LRESULT WINAPI DispatchMessageA_Hook(const MSG *lpMsg) {
-    if (lpMsg && lpMsg->message == WM_NCMBUTTONDOWN && lpMsg->wParam == HTCAPTION) {
-        HWND hRoot = GetAncestor(lpMsg->hwnd, GA_ROOT);
-        PostMessage(hRoot, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+//* One template for both the W and A versions
+template <DispatchMessage_t& Original>
+LRESULT WINAPI DispatchMessage_Hook(const MSG* lpMsg) {
+    if (lpMsg && HandleMiddleClickOnCaption(lpMsg)) {
         return 0;
     }
-    return DispatchMessageA_Original(lpMsg);
+    return Original(lpMsg);
 }
 
-// --- Ponto de Entrada do Mod ---
 BOOL Wh_ModInit() {
-    // Verifica as configurações do usuário antes de injetar os hooks
-    if (IsProcessBlacklisted()) {
-        Wh_Log(L"Processo na blacklist. O mod Middle Click Minimize foi ignorado aqui.");
-        return FALSE; // Aborta a injeção para este executável específico
-    }
+    LoadSettings();
 
-    HMODULE hUser32 = GetModuleHandle(L"user32.dll");
-    if (!hUser32) return FALSE;
-
-    FARPROC pDispatchMessageW = GetProcAddress(hUser32, "DispatchMessageW");
-    if (pDispatchMessageW) {
-        Wh_SetFunctionHook((void*)pDispatchMessageW, (void*)DispatchMessageW_Hook, (void**)&DispatchMessageW_Original);
-    }
-
-    FARPROC pDispatchMessageA = GetProcAddress(hUser32, "DispatchMessageA");
-    if (pDispatchMessageA) {
-        Wh_SetFunctionHook((void*)pDispatchMessageA, (void*)DispatchMessageA_Hook, (void**)&DispatchMessageA_Original);
-    }
-
+    WindhawkUtils::SetFunctionHook(DispatchMessageW,
+                                   DispatchMessage_Hook<DispatchMessageW_Original>,
+                                   &DispatchMessageW_Original);
+    WindhawkUtils::SetFunctionHook(DispatchMessageA,
+                                   DispatchMessage_Hook<DispatchMessageA_Original>,
+                                   &DispatchMessageA_Original);
     return TRUE;
-}
-
-void Wh_ModUninit() {
-    Wh_Log(L"Mod Middle Click Minimize descarregado.");
 }
