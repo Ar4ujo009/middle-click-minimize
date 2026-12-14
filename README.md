@@ -63,5 +63,7 @@ middle-click-minimize/
 └── README.md                      # Documentation
 ```
 
+---
+
 ### Author
 Developed by Rafael Araujo (@Ar4ujo009).
